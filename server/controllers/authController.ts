@@ -55,19 +55,19 @@ async function findOrCreateGoogleUser(profile: VerifiedGoogleProfile): Promise<S
   });
 }
 
-export async function getAuthConfig(_req: Request, res: Response): Promise<void> {
+export async function getAuthConfig(req: Request, res: Response): Promise<void> {
   const hasClientId = Boolean(env.googleClientId);
   const hasClientSecret = Boolean(env.googleClientSecret);
   res.json({
     googleEnabled: hasClientId,
     googleOAuthFlowEnabled: hasClientId && hasClientSecret,
     googleClientId: env.googleClientId || '',
-    redirectUri: getGoogleRedirectUri(),
+    redirectUri: getGoogleRedirectUri(req),
     storageMode: isUsingMongo() ? 'mongodb' : 'local',
   });
 }
 
-export async function getGoogleAuthUrl(_req: Request, res: Response): Promise<void> {
+export async function getGoogleAuthUrl(req: Request, res: Response): Promise<void> {
   if (!env.googleClientId || !env.googleClientSecret) {
     res.status(503).json({
       error:
@@ -76,7 +76,9 @@ export async function getGoogleAuthUrl(_req: Request, res: Response): Promise<vo
     return;
   }
 
-  const { state, nonce, codeChallenge } = createOAuthState();
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const redirectUri = getGoogleRedirectUri(req);
+  const { state, nonce, codeChallenge } = createOAuthState(originHeader, redirectUri, req);
   res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
     ...OAUTH_STATE_COOKIE_OPTIONS,
     maxAge: 10 * 60 * 1000,
@@ -84,7 +86,7 @@ export async function getGoogleAuthUrl(_req: Request, res: Response): Promise<vo
 
   const params = new URLSearchParams({
     client_id: env.googleClientId,
-    redirect_uri: getGoogleRedirectUri(),
+    redirect_uri: redirectUri,
     response_type: 'code',
     scope: 'openid email profile',
     state,
@@ -160,7 +162,7 @@ export async function googleCallback(req: Request, res: Response): Promise<void>
           client_secret: env.googleClientSecret,
           code,
           code_verifier: stateCheck.codeVerifier,
-          redirect_uri: getGoogleRedirectUri(),
+          redirect_uri: stateCheck.redirectUri,
         }),
         signal: controller.signal,
       });
@@ -175,20 +177,30 @@ export async function googleCallback(req: Request, res: Response): Promise<void>
     };
 
     if (!tokenResp.ok || !tokenData.id_token) {
+      if (tokenData.error === 'redirect_uri_mismatch') {
+        console.warn(`[oauth] redirect_uri_mismatch for redirect_uri=${stateCheck.redirectUri}`);
+      }
       const msg = tokenData.error
         ? mapGoogleErrorMessage(tokenData.error)
         : 'Could not exchange Google authorization code.';
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, msg));
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, msg, stateCheck.returnOrigin));
       return;
     }
 
     const profile = await verifyGoogleIdToken(tokenData.id_token, env.googleClientId);
+    if (!isValidEmail(profile.email)) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google account returned an invalid email address.', stateCheck.returnOrigin));
+      return;
+    }
     const user = await findOrCreateGoogleUser(profile);
 
     const token = signToken({ sub: user.id, email: user.email, name: user.name });
     setAuthCookie(res, token);
 
-    res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+    res.status(200).type('html').send(renderOAuthCallbackHtml(true, undefined, stateCheck.returnOrigin));
   } catch (err) {
     console.error('Google OAuth callback error:', err instanceof Error ? err.message : err);
     const message =
@@ -196,7 +208,7 @@ export async function googleCallback(req: Request, res: Response): Promise<void>
         ? err.message
         : 'Google sign-in failed. Please try again.';
     // Never return 502/503/504 from /auth/callback (Nginx intercepts them with warmup.html)
-    res.status(500).type('html').send(renderOAuthCallbackHtml(false, message));
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, message, stateCheck.returnOrigin));
   }
 }
 

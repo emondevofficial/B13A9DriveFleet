@@ -1,0 +1,42 @@
+[build]
+  command = "npx vite build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# Route API and Google OAuth callback requests to the Express Netlify Function
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/auth/callback"
+  to = "/.netlify/functions/api/auth/callback"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/auth/callback/"
+  to = "/.netlify/functions/api/auth/callback/"
+  status = 200
+  force = true
+
+# SPA fallback for React Router client-side routes (never overrides existing files or forced function routes)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+  force = false
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"

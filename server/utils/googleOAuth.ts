@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import type { Request } from 'express';
 import { env } from '../config/env.ts';
+import { getTrustedOriginHost } from './security.ts';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_PENDING_STATES = 1000;
+const MAX_CONSUMED_STATES = 2000;
 
 export const OAUTH_STATE_COOKIE_NAME = 'oauth_state_nonce';
 
@@ -13,33 +15,78 @@ export const OAUTH_STATE_COOKIE_OPTIONS = {
   path: '/auth/callback',
 };
 
-interface PendingOAuthState {
-  nonceHash: string;
-  codeVerifier: string;
-  expiresAt: number;
+interface SignedOAuthCookiePayload {
+  sh: string; // sha256(state)
+  v: string;  // PKCE code_verifier
+  r: string;  // validated returnOrigin
+  u: string;  // exact redirect_uri sent to Google
+  exp: number;
 }
 
 const globalStore = globalThis as typeof globalThis & {
-  __drivefleetOAuthStates?: Map<string, PendingOAuthState>;
+  __drivefleetConsumedOAuthStates?: Map<string, number>;
 };
 
-const pendingStates = (globalStore.__drivefleetOAuthStates ??= new Map());
+const consumedStates = (globalStore.__drivefleetConsumedOAuthStates ??= new Map());
 
-export function getAppUrl(): string {
-  const raw = env.appUrl || `http://localhost:${env.port}`;
-  return raw.replace(/\/+$/, '');
+function isLocalhost(url: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url);
 }
 
-export function getExpectedOrigin(): string {
-  return new URL(getAppUrl()).origin;
+function getAllowlistedRequestOrigin(req?: Request): string {
+  if (!req) return '';
+  const host = getTrustedOriginHost(req);
+  if (!host) return '';
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto =
+    (typeof protoHeader === 'string' && protoHeader.split(',')[0].trim().toLowerCase()) ||
+    req.protocol ||
+    'https';
+  if (proto !== 'https' && proto !== 'http') return '';
+  try {
+    const candidate = new URL(`${proto}://${host}`).origin.toLowerCase();
+    const match = env.clientOrigins.find((allowed) => allowed.toLowerCase() === candidate);
+    return match || '';
+  } catch {
+    return '';
+  }
 }
 
-export function getGoogleRedirectUri(): string {
-  return `${getAppUrl()}/auth/callback`;
+export function getAppUrl(req?: Request): string {
+  if (env.appUrl) {
+    return env.appUrl.replace(/\/+$/, '');
+  }
+  const reqOrigin = getAllowlistedRequestOrigin(req);
+  if (reqOrigin) {
+    return reqOrigin.replace(/\/+$/, '');
+  }
+  if (env.isProd || env.isNetlify) {
+    const candidate = env.clientUrl && !isLocalhost(env.clientUrl)
+      ? env.clientUrl
+      : env.productionOrigin;
+    return candidate.replace(/\/+$/, '');
+  }
+  return `http://localhost:${env.port}`;
+}
+
+export function getExpectedOrigin(req?: Request): string {
+  return new URL(getAppUrl(req)).origin;
+}
+
+export function getGoogleRedirectUri(req?: Request): string {
+  return `${getAppUrl(req)}/auth/callback`;
 }
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function getOAuthSigningKey(): Buffer {
+  return crypto.createHash('sha256').update(`drivefleet-oauth-state:${env.jwtSecret}`, 'utf8').digest();
+}
+
+function signStatePayload(encodedPayload: string): string {
+  return base64Url(crypto.createHmac('sha256', getOAuthSigningKey()).update(encodedPayload, 'utf8').digest());
 }
 
 function base64Url(buffer: Buffer): string {
@@ -50,56 +97,126 @@ function base64Url(buffer: Buffer): string {
     .replace(/=+$/, '');
 }
 
-export function createOAuthState(): { state: string; nonce: string; codeChallenge: string } {
-  const now = Date.now();
-  for (const [key, entry] of pendingStates.entries()) {
-    if (entry.expiresAt <= now) {
-      pendingStates.delete(key);
-    }
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldestKey = pendingStates.keys().next().value;
-    if (!oldestKey) break;
-    pendingStates.delete(oldestKey);
-  }
+function base64UrlDecode(encoded: string): string {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
+}
 
+export function resolveAllowedReturnOrigin(candidateOrigin: string | undefined, req?: Request): string {
+  const fallback = getExpectedOrigin(req);
+  if (!candidateOrigin) return fallback;
+  try {
+    const normalized = new URL(candidateOrigin).origin.toLowerCase();
+    const match = env.clientOrigins.find((allowed) => allowed.toLowerCase() === normalized);
+    if (match) return match;
+    if (!env.isProd && !env.isNetlify && (normalized === `http://localhost:${env.port}` || normalized === `http://127.0.0.1:${env.port}`)) {
+      return normalized;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function createOAuthState(
+  returnOrigin?: string,
+  redirectUri?: string,
+  req?: Request,
+): { state: string; nonce: string; codeChallenge: string; redirectUri: string } {
   const state = crypto.randomBytes(32).toString('hex');
-  const nonce = crypto.randomBytes(32).toString('hex');
   const codeVerifier = base64Url(crypto.randomBytes(32));
   const codeChallenge = base64Url(crypto.createHash('sha256').update(codeVerifier, 'ascii').digest());
+  const exactRedirectUri = (redirectUri || getGoogleRedirectUri(req)).replace(/\/+$/, '');
 
-  pendingStates.set(state, {
-    nonceHash: sha256Hex(nonce),
-    codeVerifier,
-    expiresAt: now + STATE_TTL_MS,
-  });
+  const payload: SignedOAuthCookiePayload = {
+    sh: sha256Hex(state),
+    v: codeVerifier,
+    r: resolveAllowedReturnOrigin(returnOrigin, req),
+    u: exactRedirectUri,
+    exp: Date.now() + STATE_TTL_MS,
+  };
 
-  return { state, nonce, codeChallenge };
+  const encoded = base64Url(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const signature = signStatePayload(encoded);
+  const nonce = `${encoded}.${signature}`;
+
+  return { state, nonce, codeChallenge, redirectUri: exactRedirectUri };
+}
+
+function pruneConsumedStates(now: number): void {
+  for (const [key, expiresAt] of consumedStates.entries()) {
+    if (expiresAt <= now) {
+      consumedStates.delete(key);
+    }
+  }
+  while (consumedStates.size >= MAX_CONSUMED_STATES) {
+    const oldestKey = consumedStates.keys().next().value;
+    if (!oldestKey) break;
+    consumedStates.delete(oldestKey);
+  }
 }
 
 export function consumeOAuthState(
   incomingState: string | undefined,
-  cookieNonce: string | undefined,
-): { valid: true; codeVerifier: string } | { valid: false } {
-  if (!incomingState || !cookieNonce) return { valid: false };
+  cookieToken: string | undefined,
+): { valid: true; codeVerifier: string; returnOrigin: string; redirectUri: string } | { valid: false } {
+  if (!incomingState || !cookieToken) return { valid: false };
 
-  const entry = pendingStates.get(incomingState);
-  if (!entry) return { valid: false };
-
-  // Single-use token: delete immediately regardless of match result
-  pendingStates.delete(incomingState);
-
-  if (entry.expiresAt <= Date.now()) {
+  const dotIndex = cookieToken.indexOf('.');
+  if (dotIndex <= 0 || dotIndex !== cookieToken.lastIndexOf('.')) {
     return { valid: false };
   }
 
-  const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
-  const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
-  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+  const encoded = cookieToken.slice(0, dotIndex);
+  const signature = cookieToken.slice(dotIndex + 1);
+  const expectedSig = signStatePayload(encoded);
+
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expectedSigBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedSigBuf.length || !crypto.timingSafeEqual(sigBuf, expectedSigBuf)) {
     return { valid: false };
   }
 
-  return { valid: true, codeVerifier: entry.codeVerifier };
+  let payload: SignedOAuthCookiePayload;
+  try {
+    payload = JSON.parse(base64UrlDecode(encoded)) as SignedOAuthCookiePayload;
+  } catch {
+    return { valid: false };
+  }
+
+  const now = Date.now();
+  if (
+    !payload ||
+    typeof payload.sh !== 'string' ||
+    typeof payload.v !== 'string' ||
+    typeof payload.r !== 'string' ||
+    typeof payload.u !== 'string' ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp <= now
+  ) {
+    return { valid: false };
+  }
+
+  const incomingHash = sha256Hex(incomingState);
+  const actualBuf = Buffer.from(incomingHash, 'utf8');
+  const expectedHashBuf = Buffer.from(payload.sh, 'utf8');
+  if (actualBuf.length !== expectedHashBuf.length || !crypto.timingSafeEqual(actualBuf, expectedHashBuf)) {
+    return { valid: false };
+  }
+
+  pruneConsumedStates(now);
+  if (consumedStates.has(incomingHash)) {
+    return { valid: false };
+  }
+  consumedStates.set(incomingHash, payload.exp);
+
+  return {
+    valid: true,
+    codeVerifier: payload.v,
+    returnOrigin: resolveAllowedReturnOrigin(payload.r),
+    redirectUri: payload.u,
+  };
 }
 
 export interface VerifiedGoogleProfile {
@@ -179,15 +296,21 @@ export function mapGoogleErrorMessage(errorCode: string): string {
   }
 }
 
-export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+export function renderOAuthCallbackHtml(
+  success: boolean,
+  errorMessage?: string,
+  returnOrigin?: string,
+): string {
   const safeError = errorMessage || 'Google authentication failed. Please try again.';
+  const targetOrigin = resolveAllowedReturnOrigin(returnOrigin);
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: safeError };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeOriginJson = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
   const fallbackRedirect = success
-    ? '/my-bookings'
-    : `/login?error=${encodeURIComponent(safeError)}`;
+    ? `${targetOrigin}/my-bookings`
+    : `${targetOrigin}/login?error=${encodeURIComponent(safeError)}`;
   const statusText = success
     ? 'Authentication successful. This window will close automatically.'
     : 'Authentication could not be completed. You may close this window and try again.';
@@ -218,8 +341,9 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
     <script>
       (function () {
         var msg = ${safeJson};
+        var targetOrigin = ${safeOriginJson};
         if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(msg, window.location.origin);
+          window.opener.postMessage(msg, targetOrigin);
           window.close();
         } else {
           window.location.href = ${JSON.stringify(fallbackRedirect).replace(/</g, '\\u003c')};

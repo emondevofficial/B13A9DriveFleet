@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '@/src/context/AuthContext';
-import { authApi, getApiErrorMessage } from '@/src/services/api';
+import { api, authApi, getApiErrorMessage } from '@/src/services/api';
 
 declare global {
   interface Window {
@@ -26,7 +26,15 @@ interface GoogleAuthButtonProps {
 }
 
 function isTrustedOAuthOrigin(origin: string): boolean {
-  return origin === window.location.origin;
+  if (origin === window.location.origin) return true;
+  if (api.defaults.baseURL) {
+    try {
+      return origin === new URL(api.defaults.baseURL).origin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function GoogleAuthButton({ label = 'Continue with Google', onSuccess }: GoogleAuthButtonProps) {

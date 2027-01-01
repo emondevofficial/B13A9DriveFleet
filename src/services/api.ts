@@ -2,7 +2,11 @@ import axios from 'axios';
 import type { AuthConfig, Booking, BookingStatus, Car, CarFormInput, User } from '@/src/types';
 
 function resolveApiBaseUrl(): string | undefined {
-  const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return undefined;
+  // Preserve Netlify Functions base path verbatim; otherwise strip trailing /api because route helpers already start with /api
+  const isNetlifyFunctionPath = /\/\.netlify\/functions\/api$/i.test(raw);
+  const configured = isNetlifyFunctionPath ? raw : raw.replace(/\/api$/i, '');
   if (!configured) return undefined;
   // Prevent a local dev .env value from breaking HTTPS cloud/preview environments
   if (
@@ -29,6 +33,9 @@ export function getApiErrorMessage(err: unknown, fallback = 'Something went wron
     const serverError = err.response?.data?.error;
     if (typeof serverError === 'string' && serverError.trim()) {
       return serverError;
+    }
+    if (err.response?.status === 404) {
+      return 'API endpoint not found (404). Verify VITE_API_URL points to your deployed DriveFleet backend server.';
     }
     if (err.message) return err.message;
   }

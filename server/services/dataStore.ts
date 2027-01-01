@@ -61,7 +61,10 @@ interface LocalDbSchema {
   bookings: BookingRecord[];
 }
 
-const BASE_DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_SERVERLESS = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const BASE_DATA_DIR = IS_SERVERLESS
+  ? path.resolve('/tmp', 'drivefleet-data')
+  : path.resolve(process.cwd(), 'data');
 const LOCAL_DB_PATH = path.resolve(BASE_DATA_DIR, 'drivefleet-store.json');
 
 const SEED_CARS: Omit<CarRecord, 'id' | 'createdAt' | 'updatedAt'>[] = [
