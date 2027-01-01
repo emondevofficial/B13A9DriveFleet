@@ -1,0 +1,6 @@
+{
+  "name": "DriveFleet",
+  "description": "Discover, compare, and rent premium vehicles for every journey with DriveFleet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
