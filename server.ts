@@ -3,7 +3,7 @@ import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express from 'express';
 import { connectDatabase } from './server/config/db.ts';
-import { env } from './server/config/env.ts';
+import { env, validateEnv } from './server/config/env.ts';
 import { googleCallback } from './server/controllers/authController.ts';
 import { verifyCsrfForMutations } from './server/middleware/auth.ts';
 import { errorHandler } from './server/middleware/errorHandler.ts';
@@ -13,48 +13,48 @@ import { carRouter } from './server/routes/carRoutes.ts';
 import { userRouter } from './server/routes/userRoutes.ts';
 import { seedInitialCarsIfEmpty } from './server/services/dataStore.ts';
 import { asyncHandler } from './server/utils/asyncHandler.ts';
+import { getTrustedOriginHost } from './server/utils/security.ts';
 
-function buildAllowedOrigins(): string[] {
-  const list = [
-    env.clientUrl,
-    env.appUrl,
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-  ].filter(Boolean);
-  return Array.from(new Set(list));
+function buildAllowedOrigins(): Set<string> {
+  const list = [...env.clientOrigins];
+  if (!env.isProd) {
+    list.push(`http://localhost:${env.port}`, `http://127.0.0.1:${env.port}`);
+  }
+  return new Set(list.map((item) => item.toLowerCase()));
 }
 
 async function startServer() {
+  validateEnv();
+
   const app = express();
   app.set('trust proxy', 1);
 
   const allowedOrigins = buildAllowedOrigins();
   app.use(
-    cors({
-      credentials: true,
-      origin(origin, callback) {
-        if (!origin) {
-          callback(null, true);
+    cors((req, callback) => {
+      const origin = req.headers.origin;
+      if (!origin) {
+        callback(null, { origin: true, credentials: true });
+        return;
+      }
+
+      try {
+        const parsed = new URL(origin);
+        const normalizedOrigin = parsed.origin.toLowerCase();
+        const originHost = parsed.host.toLowerCase();
+        const trustedHost = getTrustedOriginHost(req);
+
+        if (allowedOrigins.has(normalizedOrigin) || (trustedHost && originHost === trustedHost)) {
+          callback(null, { origin: true, credentials: true });
           return;
         }
-        if (allowedOrigins.includes(origin)) {
-          callback(null, true);
-          return;
-        }
-        // Allow same-host proxy/preview origins without wildcarding arbitrary sites
-        try {
-          const parsed = new URL(origin);
-          if (parsed.hostname.endsWith('.run.app') || parsed.hostname === 'localhost') {
-            callback(null, true);
-            return;
-          }
-        } catch {
-          // Reject malformed origins
-        }
-        const corsError = new Error('Origin not allowed by CORS') as Error & { status?: number };
-        corsError.status = 403;
-        callback(corsError);
-      },
+      } catch {
+        // Reject malformed origins
+      }
+
+      const corsError = new Error('Origin not allowed by CORS') as Error & { status?: number };
+      corsError.status = 403;
+      callback(corsError, { origin: false });
     }),
   );
 

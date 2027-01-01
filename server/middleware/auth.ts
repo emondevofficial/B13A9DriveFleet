@@ -48,19 +48,8 @@ function isOriginAllowed(origin: string, req: Request): boolean {
     const originValue = parsedOrigin.origin.toLowerCase();
     const originHost = parsedOrigin.host.toLowerCase();
 
-    if (env.appUrl) {
-      try {
-        if (originValue === new URL(env.appUrl).origin.toLowerCase()) return true;
-      } catch {
-        // Ignore malformed APP_URL
-      }
-    }
-    if (env.clientUrl) {
-      try {
-        if (originValue === new URL(env.clientUrl).origin.toLowerCase()) return true;
-      } catch {
-        // Ignore malformed CLIENT_URL
-      }
+    if (env.clientOrigins.some((allowed) => allowed.toLowerCase() === originValue)) {
+      return true;
     }
 
     const trustedHost = getTrustedOriginHost(req);

@@ -1,10 +1,22 @@
 import axios from 'axios';
 import type { AuthConfig, Booking, BookingStatus, Car, CarFormInput, User } from '@/src/types';
 
-const baseURL = (import.meta.env.VITE_API_URL || '').trim();
+function resolveApiBaseUrl(): string | undefined {
+  const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!configured) return undefined;
+  // Prevent a local dev .env value from breaking HTTPS cloud/preview environments
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured)
+  ) {
+    return undefined;
+  }
+  return configured;
+}
 
 export const api = axios.create({
-  baseURL: baseURL || undefined,
+  baseURL: resolveApiBaseUrl(),
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
